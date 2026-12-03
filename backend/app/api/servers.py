@@ -37,10 +37,11 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.ssh import test_ssh_connection
 from app.database import get_async_engine, get_session
-from app.models import Node, Server, ServerDeployment
+from app.models import Node, ProxyChain, Server, ServerDeployment, XuiServer
 from app.schemas import (
     DeployJobAccepted,
     NodeRead,
+    ServerChainPresence,
     ServerCreate,
     ServerDeployRequest,
     ServerDeploymentRead,
@@ -225,6 +226,75 @@ async def test_server(
     if not server:
         raise HTTPException(status_code=404, detail="Server not found")
     return await _probe_one(server, session, direct=direct)
+
+
+@router.get("/{server_id:int}/chain-presence", response_model=ServerChainPresence)
+async def chain_presence(server_id: int, session: AsyncSession = Depends(get_session)):
+    """What an x-ui reinstall/uninstall would wipe on this server.
+
+    Counts chains bound to the server's panel(s) in our DB, then scans
+    the live panel for chain inbounds — ours (`[pitun:<our id>]` in the
+    remark), a foreign PiTun install's (a different mark), and legacy
+    unmarked `chain-*` tags. Read-only; panel errors degrade to a
+    DB-only answer with `error` set.
+    """
+    from app.core.install_id import get_install_id, remark_owner
+    from app.core.xui_api import XuiClient
+    from app.core.xui_chain import _api_base_url
+
+    server = await session.get(Server, server_id)
+    if not server:
+        raise HTTPException(status_code=404, detail="Server not found")
+
+    xs_rows = list((
+        await session.exec(select(XuiServer).where(XuiServer.server_id == server_id))
+    ).all())
+    xs_ids = [x.id for x in xs_rows]
+    local_chains = 0
+    if xs_ids:
+        local_chains = len(list((
+            await session.exec(
+                select(ProxyChain).where(
+                    (ProxyChain.relay_xui_server_id.in_(xs_ids))  # type: ignore[union-attr]
+                    | (ProxyChain.exit_xui_server_id.in_(xs_ids)),  # type: ignore[union-attr]
+                )
+            )
+        ).all()))
+    # get_install_id commits (expiring ORM rows), so every attribute we
+    # still need is captured into plain locals first.
+    panel_url = panel_token = None
+    if xs_rows:
+        panel_url = _api_base_url(xs_rows[0], server)
+        panel_token = xs_rows[0].api_token
+    install_id = await get_install_id(session)
+
+    result = ServerChainPresence(server_id=server_id, local_chains=local_chains)
+    if panel_url is None:
+        return result
+
+    try:
+        async with XuiClient(
+            base_url=panel_url,
+            api_token=panel_token, verify_tls=False,
+        ) as client:
+            inbounds = await client.list_inbounds()
+        own = foreign = legacy = 0
+        for ib in inbounds:
+            remark = str(ib.get("remark") or "")
+            owner = remark_owner(remark)
+            if owner is not None:
+                if owner == install_id:
+                    own += 1
+                else:
+                    foreign += 1
+            elif str(ib.get("tag") or "").startswith("chain-"):
+                legacy += 1
+        result.own_marked_inbounds = own
+        result.foreign_marked_inbounds = foreign
+        result.legacy_chain_inbounds = legacy
+    except Exception as e:  # noqa: BLE001
+        result.error = f"{type(e).__name__}: {str(e)[:180]}"
+    return result
 
 
 @router.post(
@@ -576,24 +646,41 @@ async def deploy_to_server(
                                 .where(ServerDeployment.server_id == srv_id)
                                 .where(ServerDeployment.protocol == body.protocol)
                             )).first()
-                            if not existing_dep:
-                                # WG-specific config: server-level state
-                                # (port, network, DNS) — peers go to
-                                # DeploymentClient rows below.
-                                wg_dep_config = {
-                                    "server_port": int(plan.env.get("SERVER_PORT", "51820")),
-                                    "wg_network_4": plan.env.get("WG_NETWORK_4", "10.66.66.0/24"),
-                                    "wg_network_6": plan.env.get("WG_NETWORK_6", "fd42:42:42::/64"),
-                                    "dns_1": plan.env.get("DNS_1", "1.1.1.1"),
-                                    "dns_2": plan.env.get("DNS_2", "1.0.0.1"),
-                                    "allowed_ips": plan.env.get("ALLOWED_IPS", "0.0.0.0/0,::/0"),
+                            # WG-specific config: server-level state
+                            # (port, network, DNS, optional outbound SOCKS)
+                            # — peers go to DeploymentClient rows below.
+                            wg_dep_config = {
+                                "server_port": int(plan.env.get("SERVER_PORT", "51820")),
+                                "wg_network_4": plan.env.get("WG_NETWORK_4", "10.66.66.0/24"),
+                                "wg_network_6": plan.env.get("WG_NETWORK_6", "fd42:42:42::/64"),
+                                "dns_1": plan.env.get("DNS_1", "1.1.1.1"),
+                                "dns_2": plan.env.get("DNS_2", "1.0.0.1"),
+                                "allowed_ips": plan.env.get("ALLOWED_IPS", "0.0.0.0/0,::/0"),
+                            }
+                            socks_host = plan.env.get("SOCKS_HOST")
+                            if socks_host:
+                                wg_dep_config["outbound_socks"] = {
+                                    "host": socks_host,
+                                    "port": int(plan.env.get("SOCKS_PORT", "1080")),
+                                    "username": plan.env.get("SOCKS_USER", ""),
+                                    "password": plan.env.get("SOCKS_PASS", ""),
+                                    "udp": plan.env.get("SOCKS_UDP", "no") == "yes",
                                 }
+                            if not existing_dep:
                                 existing_dep = ServerDeployment(
                                     server_id=srv_id,
                                     protocol=body.protocol,
                                     config_json=json.dumps(wg_dep_config),
                                     status="deployed",
                                 )
+                                s.add(existing_dep)
+                                await s.flush()
+                            else:
+                                # Redeploy: refresh server-level config so
+                                # outbound-SOCKS state does not go stale.
+                                existing_dep.config_json = json.dumps(wg_dep_config)
+                                existing_dep.status = "deployed"
+                                existing_dep.updated_at = datetime.now(timezone.utc)
                                 s.add(existing_dep)
                                 await s.flush()
                             client = DeploymentClient(

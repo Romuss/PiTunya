@@ -17,6 +17,7 @@ from app.schemas import (
     ActiveNodeUpdate,
     DataVersions,
     HostVersions,
+    HttpsCertReissueResult,
     ModeUpdate,
     PitunVersions,
     RuntimeVersions,
@@ -549,6 +550,26 @@ async def reload_config(
     await dispatch_dataplane(background_tasks, "reload")
 
 
+@router.post("/https-cert/reissue", response_model=HttpsCertReissueResult)
+async def reissue_https_cert():
+    """Force re-issue of the panel's HTTPS leaf certificate.
+
+    Runs the host's gen-cert.sh with --force (same script install.sh
+    uses) and reloads the gateway nginx. Plain HTTP on :80 is
+    unaffected, so a failure here can never lock the operator out.
+    """
+    from app.core.https_cert import https_cert_manager
+
+    try:
+        result = await https_cert_manager.reissue()
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=str(e)[:400]) from e
+    return HttpsCertReissueResult(
+        ok=result.ok, output=result.output,
+        nginx_reloaded=result.nginx_reloaded,
+    )
+
+
 # ── Mode ──────────────────────────────────────────────────────────────────────
 
 @router.post("/mode", status_code=204)
@@ -647,6 +668,15 @@ async def set_active_node(
     node = await session.get(Node, body.node_id)
     if not node:
         raise HTTPException(404, "Node not found")
+    # Flow uniqueness: a node assigned to an extra endpoint can't become
+    # the main flow's active node (balancers are exempt by design).
+    from app.core.endpoints import flow_for_node
+    flow = await flow_for_node(session, body.node_id)
+    if flow not in (None, "main flow"):
+        raise HTTPException(
+            400,
+            f"Node {node.name!r} is already assigned to endpoint {flow!r}",
+        )
     await _set_setting(session, "active_node_id", str(body.node_id))
     await session.commit()
 

@@ -647,7 +647,15 @@ def _routing_rule_to_xray(
     single `node-<id>` outbound — so circle rotation can hot-swap the
     selected node via the gRPC balancerOverride API without a restart.
     """
-    values = [v.strip() for v in rule.match_value.split(",") if v.strip()]
+    from app.core.rule_values import keep_valid
+    values, dropped = keep_valid(rule.rule_type, [v.strip() for v in (rule.match_value or "").split(",") if v.strip()])
+    if dropped:
+        # One bad value (a domain in an IP rule, a typo) must not make xray
+        # refuse the whole config and take the LAN's gateway down.
+        logger.warning("Routing rule %s (%r): skipped values xray would refuse: %s",
+                       getattr(rule, "id", "?"), getattr(rule, "name", ""), ", ".join(dropped[:10]))
+    if not values:
+        return None
 
     xray_rule: Dict[str, Any] = {"type": "field"}
 
@@ -1010,6 +1018,25 @@ def resolve_active_circle(circles, active_node_id):
 # session that's already up. Present only when there's an active node.
 SPEED_PROBE_PORT = 10809
 SPEED_PROBE_TAG = "speed-probe"
+
+
+def _observatory_for_balancers(balancers: List[Dict[str, Any]]) -> Dict[str, Any]:
+    selectors = sorted({
+        tag
+        for balancer in balancers
+        if balancer.get("strategy", {}).get("type") == "leastPing"
+        for tag in balancer.get("selector", [])
+    })
+    if not selectors:
+        return {}
+    return {
+        "observatory": {
+            "subjectSelector": selectors,
+            "probeUrl": "https://www.google.com/generate_204",
+            "probeInterval": "30s",
+            "enableConcurrency": True,
+        }
+    }
 
 
 def generate_config(
@@ -1555,6 +1582,7 @@ def generate_config(
             "rules": routing_rules,
             **({"balancers": xray_balancers} if xray_balancers else {}),
         },
+        **_observatory_for_balancers(xray_balancers),
     }
 
     return config
@@ -1694,6 +1722,21 @@ def _explain_xray_stderr(stderr: str) -> str | None:
     return None
 
 
+def _restore_previous_config() -> bool:
+    """Put back the config xray ran with before the last write (if any)."""
+    path = Path(settings.xray_config_path)
+    prev = path.with_suffix(path.suffix + ".prev")
+    if not prev.exists():
+        return False
+    try:
+        os.replace(prev, path)
+    except OSError as exc:
+        logger.error("Could not restore the previous xray config: %s", exc)
+        return False
+    logger.error("New xray config was rejected; the previous working config is kept")
+    return True
+
+
 async def _persist_validation_error(message: str | None) -> None:
     """Save (or clear) the last xray validation error in the Settings
     table so the UI can surface it on the Diagnostics / Dashboard page.
@@ -1797,6 +1840,14 @@ async def _write_config_unlocked(
             json.dump(config, f, indent=2)
             f.flush()
             os.fsync(f.fileno())
+        if path.exists():
+            # The config xray runs with now: put back if the new one fails
+            # validation, so a reload never swaps in a config xray refuses.
+            prev = path.with_suffix(path.suffix + ".prev")
+            try:
+                prev.write_bytes(path.read_bytes())
+            except OSError:
+                pass
         os.replace(tmp, path)
 
     await asyncio.to_thread(_write)
@@ -1818,7 +1869,7 @@ async def _write_config_unlocked(
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=10)
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=10)
         except asyncio.TimeoutError:
             proc.kill()
             await proc.wait()
@@ -1833,7 +1884,13 @@ async def _write_config_unlocked(
             await _persist_validation_error(None)
             return None
 
+        # xray prints "Failed to start: ..." on stdout, not stderr.
         stderr_text = stderr.decode(errors="replace")
+        failed = [ln for ln in stdout.decode(errors="replace").splitlines() if "Failed to start" in ln
+                  or ln.startswith("main:") or "infra/conf" in ln]
+        if failed:
+            stderr_text = (stderr_text + "\n" + "\n".join(failed)).strip()
+        await asyncio.to_thread(_restore_previous_config)
         hint = _explain_xray_stderr(stderr_text)
         tail = stderr_text.strip().splitlines()[-1] if stderr_text.strip() else "(empty stderr)"
 
@@ -1874,3 +1931,166 @@ async def _write_config_unlocked(
         # Pre-flight is advisory — never block the write on a probe error.
         logger.debug("xray config pre-flight validation skipped: %s", exc)
         return None
+
+
+# ── Proxy endpoints (per-endpoint xray processes) ───────────────────────────
+
+
+def generate_endpoint_config(
+    *,
+    socks_port: int,
+    node: Optional[Node],
+    balancer: Optional[BalancerGroup],
+    set_rules: List[RoutingRule],
+    all_nodes: List[Node],
+    balancer_groups: List[BalancerGroup],
+    settings_map: Dict[str, str],
+) -> Dict[str, Any]:
+    """Config for one extra SOCKS5 endpoint (its own xray process).
+
+    Exactly one of `node` / `balancer` is set — the endpoint's assigned
+    egress. `set_rules` are the attached RoutingSet's rules (empty for
+    mode=global); the catch-all always lands on the assigned egress.
+    LAN proxy auth mirrors the main flow's global settings.
+    """
+    if (node is None) == (balancer is None):
+        raise ValueError("endpoint needs exactly one of node / balancer")
+
+    lan_auth_enabled = (
+        settings_map.get("lan_proxy_auth_enabled", "false").lower() == "true"
+    )
+    lan_auth_user = settings_map.get("lan_proxy_auth_user", "").strip()
+    lan_auth_pass = settings_map.get("lan_proxy_auth_pass", "")
+    if lan_auth_enabled and (not lan_auth_user or not lan_auth_pass):
+        raise ValueError(
+            "lan_proxy_auth_enabled=true but credentials are empty — "
+            "fix Settings before starting an endpoint"
+        )
+
+    main_tag = f"node-{node.id}" if node is not None else f"balancer-{balancer.id}"
+
+    outbounds: List[Dict[str, Any]] = []
+    used_ids: set = set()
+
+    if node is not None:
+        ob = _build_outbound(node)
+        _apply_chain(node, ob, outbounds, used_ids, all_nodes)
+        outbounds.append(ob)
+        used_ids.add(node.id)
+
+    # Balancers: the assigned one plus any referenced by `balancer:X`
+    # rules in the attached set. Member outbounds are shared per node id.
+    xray_balancers = []
+    for bg in balancer_groups:
+        if not bg.enabled:
+            continue
+        ids = json.loads(bg.node_ids) if isinstance(bg.node_ids, str) else bg.node_ids
+        selector = []
+        for nid in ids:
+            member = next((n for n in all_nodes if n.id == nid and n.enabled), None)
+            if member is None:
+                continue
+            if nid not in used_ids:
+                try:
+                    ob = _build_outbound(member)
+                    _apply_chain(member, ob, outbounds, used_ids, all_nodes)
+                    outbounds.append(ob)
+                    used_ids.add(nid)
+                except Exception as exc:
+                    logger.warning("Endpoint balancer node %d skip: %s", nid, exc)
+                    continue
+            selector.append(f"node-{nid}")
+        if selector:
+            xray_balancers.append({
+                "tag": f"balancer-{bg.id}",
+                "selector": selector,
+                "strategy": {"type": bg.strategy},
+            })
+    if balancer is not None and not any(
+        b["tag"] == main_tag for b in xray_balancers
+    ):
+        raise ValueError(f"balancer {balancer.id} has no usable member nodes")
+
+    # Nodes referenced by `node:<id>` actions inside the set's rules.
+    for rule in set_rules:
+        if not rule.enabled or not rule.action.startswith("node:"):
+            continue
+        try:
+            nid = int(rule.action.split(":", 1)[1])
+        except (ValueError, IndexError):
+            continue
+        if nid in used_ids:
+            continue
+        ref = next((n for n in all_nodes if n.id == nid and n.enabled), None)
+        if ref is None:
+            continue
+        try:
+            ob = _build_outbound(ref)
+            _apply_chain(ref, ob, outbounds, used_ids, all_nodes)
+            outbounds.append(ob)
+            used_ids.add(nid)
+        except Exception as exc:
+            logger.warning("Endpoint rule node %d skip: %s", nid, exc)
+
+    outbounds += [
+        {"tag": "direct", "protocol": "freedom",
+         "streamSettings": {"sockopt": {"mark": 255, "domainStrategy": "UseIP"}}},
+        {"tag": "block", "protocol": "blackhole"},
+    ]
+
+    # DNS through the endpoint's egress (no local-resolver leak). Plain
+    # UDP/53 to an anycast IP — the rule below sends it via the node or
+    # through the assigned balancer.
+    dns_rule: Dict[str, Any] = {"type": "field", "network": "tcp,udp", "port": "53"}
+    if node is not None:
+        dns_rule["outboundTag"] = main_tag
+    else:
+        dns_rule["balancerTag"] = main_tag
+    routing_rules: List[Dict[str, Any]] = [dns_rule]
+    for rule in set_rules:
+        if not rule.enabled:
+            continue
+        xr = _routing_rule_to_xray(
+            rule,
+            node.id if node is not None else None,
+            active_balancer_tag=main_tag if balancer is not None else None,
+        )
+        if xr is not None:
+            routing_rules.append(xr)
+    # Catch-all: everything unmatched takes the assigned egress.
+    catch_all: Dict[str, Any] = {"type": "field", "network": "tcp,udp"}
+    if node is not None:
+        catch_all["outboundTag"] = main_tag
+    else:
+        catch_all["balancerTag"] = main_tag
+    routing_rules.append(catch_all)
+
+    socks_settings: Dict[str, Any] = {"auth": "noauth", "udp": True}
+    if lan_auth_enabled:
+        socks_settings["auth"] = "password"
+        socks_settings["accounts"] = [{"user": lan_auth_user, "pass": lan_auth_pass}]
+
+    return {
+        "log": {"loglevel": settings_map.get("log_level", "warning")},
+        "dns": {"servers": ["1.1.1.1"]},
+        "inbounds": [{
+            "tag": "ep-in",
+            "protocol": "socks",
+            "listen": "0.0.0.0",
+            "port": socks_port,
+            "settings": socks_settings,
+            "sniffing": {
+                "enabled": True,
+                "destOverride": ["http", "tls"],
+                "routeOnly": False,
+            },
+        }],
+        "outbounds": outbounds,
+        "routing": {
+            "domainStrategy": "IPIfNonMatch",
+            "domainMatcher": "hybrid",
+            "rules": routing_rules,
+            **({"balancers": xray_balancers} if xray_balancers else {}),
+        },
+        **_observatory_for_balancers(xray_balancers),
+    }

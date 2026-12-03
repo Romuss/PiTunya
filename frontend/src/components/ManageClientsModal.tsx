@@ -8,6 +8,7 @@ import { QRCodeSVG } from 'qrcode.react'
 
 import { serversApi } from '@/api/client'
 import { ModalShell } from '@/components/ModalShell'
+import { OutboundSocksSection } from '@/components/OutboundSocksSection'
 import { useT } from '@/hooks/useT'
 import { useConfirm } from '@/components/ConfirmModal'
 import {
@@ -359,6 +360,9 @@ export function ManageClientsModal({
             onClose={onQrClose}
           />
         )}
+
+        {/* Outbound SOCKS5 retrofit — toggles the mode on the live server */}
+        <OutboundSocksSection serverId={server.id} />
 
         {/* Footer */}
         <div className="flex justify-end pt-4">

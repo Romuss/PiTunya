@@ -72,6 +72,72 @@ async def _reapply_limits() -> None:
     await reapply_on_boot()
 
 
+async def _heal_active_node_on_boot(session) -> None:
+    """Heal ``active_node_id`` on backend startup.
+
+    Mirrors the delete-time heal in ``app.api.nodes`` but keeps the boot
+    path's existing logging and recovery semantics. If the stored active node
+    is missing or disabled, fall back to the first enabled node that is NOT
+    already assigned to an extra SOCKS5 endpoint (one-node-per-flow
+    invariant). If every survivor is already assigned, clear the setting.
+    """
+    from sqlmodel import select
+    from app.core.endpoints import endpoint_assigned_node_ids_subquery
+    from app.models import Settings as DBSettings, Node
+
+    log = logging.getLogger(__name__)
+
+    try:
+        session.sync_session.expire_on_commit = False
+    except Exception:  # noqa: BLE001
+        pass
+
+    row = (await session.exec(
+        select(DBSettings).where(DBSettings.key == "active_node_id")
+    )).first()
+    stale = False
+    if row and row.value:
+        try:
+            target_id = int(row.value)
+        except (TypeError, ValueError):
+            target_id = None
+            stale = True
+        else:
+            node = await session.get(Node, target_id)
+            if node is None or not node.enabled:
+                stale = True
+
+        if stale:
+            enabled_nodes = (await session.exec(
+                select(Node).where(
+                    Node.enabled == True,  # noqa: E712
+                    Node.id.notin_(endpoint_assigned_node_ids_subquery()),  # type: ignore[union-attr,attr-defined]
+                ).order_by(Node.id)
+            )).all()
+            new_id = enabled_nodes[0].id if enabled_nodes else None
+            new_name = enabled_nodes[0].name if enabled_nodes else None
+            old_value = row.value
+            if new_id is not None:
+                row.value = str(new_id)
+                session.add(row)
+                await session.commit()
+                log.warning(
+                    "active_node_id healed on boot: %r -> %d (%r) "
+                    "— previous value referenced a missing or disabled node",
+                    old_value, new_id, new_name,
+                )
+            else:
+                row.value = ""
+                session.add(row)
+                await session.commit()
+                log.warning(
+                    "active_node_id cleared on boot: previous %r referenced "
+                    "a missing/disabled node, and there are no other enabled "
+                    "nodes to fall back to. Add a node and set it active.",
+                    old_value,
+                )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # ── Startup ──────────────────────────────────────────────────────────────
@@ -142,6 +208,8 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(_reapply_limits())
     from app.core.updater import auto_check_loop
     _update_check_task = asyncio.create_task(auto_check_loop())
+    from app.assistant.cleanup import cleanup_loop
+    _assistant_cleanup_task = asyncio.create_task(cleanup_loop())
 
     try:
         from app.core.xui_deployment import backfill as _backfill_xui_deployments
@@ -295,75 +363,11 @@ async def lifespan(app: FastAPI):
     # direct routing. A clear log line + auto-pick of the first enabled
     # node lets the admin spot it on the next health check.
     try:
-        from sqlmodel import select
         from sqlmodel.ext.asyncio.session import AsyncSession
         from app.database import get_async_engine
-        from app.models import Settings as DBSettings, Node
 
         async with AsyncSession(get_async_engine()) as session:
-            # Disable expire-on-commit so attribute reads after
-            # `session.commit()` (e.g. `enabled_nodes[0].name` on the
-            # log line below) don't trigger a sync lazy-load and the
-            # `MissingGreenlet: greenlet_spawn has not been called`
-            # error. Same systemic fix we applied to the orchestrate_*
-            # functions in 1.3.0-beta — kept the check working when
-            # SQLAlchemy upgraded its expire semantics. Without this,
-            # the integrity check was silently skipping every boot
-            # (logged as "integrity check skipped: greenlet_spawn..."
-            # — best-effort fallback).
-            try:
-                session.sync_session.expire_on_commit = False
-            except Exception:  # noqa: BLE001
-                pass
-
-            row = (await session.exec(
-                select(DBSettings).where(DBSettings.key == "active_node_id")
-            )).first()
-            stale = False
-            if row and row.value:
-                try:
-                    target_id = int(row.value)
-                except (TypeError, ValueError):
-                    target_id = None
-                    stale = True
-                else:
-                    node = await session.get(Node, target_id)
-                    if node is None or not node.enabled:
-                        stale = True
-
-                if stale:
-                    enabled_nodes = (await session.exec(
-                        select(Node).where(Node.enabled == True).order_by(Node.id)
-                    )).all()
-                    # Snapshot fields we need AFTER commit before
-                    # invoking the commit — even with expire_on_commit
-                    # off, this is a belt-and-braces guarantee against
-                    # future SQLAlchemy default-behaviour drift.
-                    new_id = enabled_nodes[0].id if enabled_nodes else None
-                    new_name = enabled_nodes[0].name if enabled_nodes else None
-                    old_value = row.value
-                    if new_id is not None:
-                        row.value = str(new_id)
-                        session.add(row)
-                        await session.commit()
-                        logger.warning(
-                            "active_node_id healed on boot: %r -> %d (%r) "
-                            "— previous value referenced a missing or disabled node",
-                            old_value, new_id, new_name,
-                        )
-                    else:
-                        # No enabled nodes at all — clear the setting so
-                        # config_gen / auto-start skip cleanly. Admin will
-                        # add a node and pick it manually.
-                        row.value = ""
-                        session.add(row)
-                        await session.commit()
-                        logger.warning(
-                            "active_node_id cleared on boot: previous %r referenced "
-                            "a missing/disabled node, and there are no other enabled "
-                            "nodes to fall back to. Add a node and set it active.",
-                            old_value,
-                        )
+            await _heal_active_node_on_boot(session)
     except Exception as exc:
         # Healing is best-effort — never block backend startup on it.
         logger.warning("active_node_id integrity check skipped: %s", exc)
@@ -391,13 +395,27 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         logger.warning("Auto-start on boot failed: %s", exc)
 
+    # Extra proxy endpoints: bring up every enabled one (its own xray).
+    try:
+        from sqlmodel import select as _select
+        from sqlmodel.ext.asyncio.session import AsyncSession as _AsyncSession
+        from app.core.endpoint_manager import endpoint_manager
+        async with _AsyncSession(get_async_engine()) as _ep_session:
+            await endpoint_manager.sync_from_db(_ep_session)
+    except Exception as exc:
+        logger.warning("Endpoint sync on boot failed: %s", exc)
+
     yield
 
     # ── Shutdown ─────────────────────────────────────────────────────────────
     logger.info("PiTun backend shutting down")
+    from app.core.endpoint_manager import endpoint_manager
     from app.core.geo_scheduler import geo_scheduler
 
+    await endpoint_manager.shutdown()
+
     _update_check_task.cancel()
+    _assistant_cleanup_task.cancel()
     health_checker.stop()
     subscription_scheduler.stop()
     circle_scheduler.stop()
@@ -520,7 +538,7 @@ app.add_middleware(
 )
 
 # ── Routers ───────────────────────────────────────────────────────────────────
-from app.api import domain_stats as domain_stats_api, resources as resources_api, nodes, routing, routing_sets, subscriptions, system, geodata, logs, dns, balancers, auth, nodecircle, devices, diagnostics, events, servers, scripts, server_tasks, server_clients, templates, user_agents, xui, network, autocheck, backup, config_io, connections
+from app.api import domain_stats as domain_stats_api, resources as resources_api, nodes, routing, routing_sets, subscriptions, system, geodata, logs, dns, balancers, auth, nodecircle, devices, diagnostics, events, servers, scripts, server_tasks, server_clients, templates, user_agents, xui, network, autocheck, backup, config_io, connections, endpoints
 from app.core.auth import get_current_user
 
 app.include_router(auth.router, prefix="/api")
@@ -557,7 +575,8 @@ app.include_router(server_tasks.router, prefix="/api", dependencies=_auth)
 app.include_router(server_tasks.ws_router, prefix="/api")
 # WireGuard server-side client management (since v1.3.0-beta.4) — auth-gated.
 app.include_router(server_clients.router, prefix="/api", dependencies=_auth)
-# x-ui-pro / 3x-ui panel management (since v1.3.0-beta.7) — auth-gated.
+app.include_router(server_clients.outbound_router, prefix="/api", dependencies=_auth)
+app.include_router(endpoints.router, prefix="/api", dependencies=_auth)# x-ui-pro / 3x-ui panel management (since v1.3.0-beta.7) — auth-gated.
 app.include_router(xui.router, prefix="/api", dependencies=_auth)
 # Host network configuration UI (since v1.3.3) — auth-gated.
 app.include_router(network.router, prefix="/api", dependencies=_auth)
@@ -569,6 +588,12 @@ app.include_router(user_agents.router, prefix="/api", dependencies=_auth)
 app.include_router(autocheck.router, prefix="/api", dependencies=_auth)
 # v2.0 — Connection tracker (live conntrack view)
 app.include_router(connections.router, prefix="/api", dependencies=_auth)
+# v1.8.0 — AI assistant (upstream merge)
+from app.api import assistant as assistant_api
+app.include_router(assistant_api.router, prefix="/api", dependencies=_auth)
+# MCP clients authenticate with their own tokens, not the panel login.
+from app.api import mcp as mcp_api
+app.include_router(mcp_api.router, prefix="/api")
 
 
 # ── Prometheus metrics (no auth — for scraping) ──────────────────────────────

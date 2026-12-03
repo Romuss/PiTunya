@@ -11,6 +11,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.config import APP_VERSION
 from app.core.dataplane import dispatch_dataplane
+from app.core.endpoints import endpoint_assigned_node_ids_subquery
 from app.database import get_async_engine, get_session
 from app.models import BalancerGroup, Node, RoutingRule
 from app.schemas import (
@@ -419,7 +420,10 @@ async def _heal_active_node_after_delete(
 
     survivors = (await session.exec(
         select(Node)
-        .where(Node.enabled == True)  # noqa: E712
+        .where(
+            Node.enabled == True,  # noqa: E712
+            Node.id.notin_(endpoint_assigned_node_ids_subquery()),  # type: ignore[union-attr,attr-defined]
+        )
         .order_by(Node.is_online.desc(), Node.id)  # type: ignore[union-attr]
     )).all()
 
@@ -510,6 +514,17 @@ async def delete_node(
 
     was_naive = node.protocol == "naive"
     log = logging.getLogger(__name__)
+
+    # A node assigned to an extra endpoint is that flow's only egress —
+    # deleting it would strand the endpoint on a dead config.
+    from app.core.endpoints import flow_for_node
+    flow = await flow_for_node(session, node_id)
+    if flow not in (None, "main flow"):
+        raise HTTPException(
+            400,
+            f"Node is assigned to endpoint {flow!r} — reassign or delete "
+            "the endpoint first",
+        )
 
     # Tear down sidecar BEFORE committing DB changes. If the DB commit later
     # fails, `naive_manager.sync_all()` on next boot will reconcile the

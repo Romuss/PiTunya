@@ -5,6 +5,7 @@ import { systemApi } from '@/api/client'
 import HostNetworkSection from '@/components/HostNetworkSection'
 import BackupSection from '@/components/BackupSection'
 import { UpdateSection } from '@/components/UpdateSection'
+import { AssistantSection } from '@/components/AssistantSection'
 import { ResourceLimitsForm } from '@/components/ResourceLimitsForm'
 import {
   Settings as SettingsIcon,
@@ -27,6 +28,7 @@ import {
 import { clsx } from 'clsx'
 import { useT } from '@/hooks/useT'
 import { useConfirm } from '@/components/ConfirmModal'
+import { apiErrorText } from '@/lib/apiError'
 import type { SystemSettings } from '@/types'
 
 // Dynamic key-value form that mirrors `SystemSettings` but preserves
@@ -275,6 +277,8 @@ export function Settings() {
           unfindable. */}
       <UpdateSection />
 
+      <AssistantSection />
+
       {/* Restart warning */}
       {hasChanges && (
         <div className="flex items-center gap-2 rounded-lg bg-yellow-50 dark:bg-yellow-950/30 border border-yellow-200 dark:border-yellow-900/50 px-4 py-2.5 text-xs text-yellow-700 dark:text-yellow-300">
@@ -350,10 +354,25 @@ export function Settings() {
             <Lock className="h-3.5 w-3.5" />
             {t('Download PiTun root CA', 'Скачать root-CA PiTun')}
           </a>
+          <HttpsReissueButton />
+          {window.location.protocol === 'https:' ? (
+            <p className="text-[12px] text-green-400">
+              {t('This page is open over HTTPS now.', 'Эта страница сейчас открыта по HTTPS.')}
+            </p>
+          ) : (
+            <p className="text-[12px] text-yellow-400">
+              {t('This page is open over plain HTTP: the certificate does not apply here. Open ',
+                'Эта страница открыта по обычному HTTP — сертификат здесь не действует. Откройте ')}
+              <a href={`https://${window.location.hostname}/`} className="underline hover:text-yellow-300">
+                https://{window.location.hostname}/
+              </a>
+              {t(' (bookmark that address).', ' (и сохраните в закладки этот адрес).')}
+            </p>
+          )}
           <p className="text-[11px] text-gray-600">
             {t(
-              'After trusting the CA, reopen the panel over https://. macOS: add to Keychain → System and mark "Always Trust". Windows: import into "Trusted Root Certification Authorities". Firefox: Settings → Privacy → Certificates → Import (trust for websites).',
-              'После доверия CA открой панель по https://. macOS: добавь в Keychain → System и поставь «Always Trust». Windows: импорт в «Доверенные корневые центры сертификации». Firefox: Настройки → Приватность → Сертификаты → Импорт (доверять сайтам).',
+              'Trusting the CA: Windows — open the file, "Install certificate" → Current user → "Place all certificates in the following store" → "Trusted Root Certification Authorities" (the automatic choice puts it in the wrong store), then restart the browser. macOS: Keychain → System, "Always Trust". Firefox has its own store: Settings → Privacy → Certificates → Import (trust for websites). Android/iOS: install as a CA certificate in security settings.',
+              'Доверие CA: Windows — открыть файл, «Установить сертификат» → Текущий пользователь → «Поместить все сертификаты в следующее хранилище» → «Доверенные корневые центры сертификации» (автовыбор кладёт его не туда), затем перезапустить браузер. macOS: Keychain → System, «Always Trust». У Firefox своё хранилище: Настройки → Приватность → Сертификаты → Импорт (доверять сайтам). Android/iOS: установить как сертификат ЦС в настройках безопасности.',
             )}
           </p>
         </div>
@@ -563,6 +582,53 @@ function PasswordField({
         </button>
       </div>
       {hint && <p className="text-[11px] text-gray-600 mt-1">{hint}</p>}
+    </div>
+  )
+}
+
+
+// Force re-issue of the HTTPS leaf certificate (same host-side
+// gen-cert.sh that install.sh runs). HTTP on :80 is untouched, so a
+// failed re-issue can't lock anyone out.
+function HttpsReissueButton() {
+  const t = useT()
+  const [state, setState] = useState<'idle' | 'busy' | 'ok' | 'err'>('idle')
+  const [detail, setDetail] = useState('')
+  const reissue = useMutation({
+    mutationFn: () => systemApi.reissueHttpsCert(),
+    onSuccess: (r) => {
+      setState('ok')
+      setDetail(
+        r.nginx_reloaded
+          ? t('Certificate re-issued; nginx reloaded.', 'Сертификат перевыпущен; nginx перезагружен.')
+          : t('Certificate re-issued, but the nginx reload failed — restart pitun-nginx on the box.', 'Сертификат перевыпущен, но перезагрузка nginx не удалась — перезапустите pitun-nginx на боксе.'),
+      )
+    },
+    onError: (e) => {
+      setState('err')
+      setDetail(apiErrorText(e, 're-issue failed'))
+    },
+  })
+  return (
+    <div className="space-y-1.5">
+      <button
+        type="button"
+        onClick={() => { setState('busy'); setDetail(''); reissue.mutate() }}
+        disabled={state === 'busy'}
+        className="inline-flex items-center gap-2 rounded-lg bg-gray-800 hover:bg-gray-700 px-3 py-2 text-[12px] text-gray-200 font-medium disabled:opacity-50 transition-colors"
+        title={t(
+          'Re-issue the panel certificate (e.g. after the LAN IP changed). Plain HTTP keeps working either way.',
+          'Перевыпустить сертификат панели (например, после смены LAN IP). Обычный HTTP продолжит работать в любом случае.',
+        )}
+      >
+        <RefreshCw className={clsx('h-3.5 w-3.5', state === 'busy' && 'animate-spin')} />
+        {state === 'busy' ? t('Re-issuing…', 'Перевыпускаю…') : t('Re-issue certificate', 'Перевыпустить сертификат')}
+      </button>
+      {detail && (
+        <p className={clsx('text-[11px]', state === 'err' ? 'text-red-400' : 'text-green-400')}>
+          {detail}
+        </p>
+      )}
     </div>
   )
 }

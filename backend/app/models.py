@@ -525,6 +525,35 @@ class NodeCircle(SQLModel, table=True):
     last_check_result: Optional[str] = None
 
 
+class ProxyEndpoint(SQLModel, table=True):
+    """An extra SOCKS5 entry point with its own xray process.
+
+    Unlike the main flow (TPROXY + active node), an endpoint carries
+    only a SOCKS5 inbound and routes everything to its assigned node
+    (`mode="global"`) or through a RoutingSet's rules with the assigned
+    node as the catch-all (`mode="routing_set"`). Exactly one of
+    `node_id` / `balancer_id` is set (balancers are exempt from the
+    flow-uniqueness rule). Hard cap: MAX_PROXY_ENDPOINTS (9) — each
+    endpoint is its own xray process.
+    """
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    name: str = Field(unique=True, index=True)
+    enabled: bool = True
+    socks_port: int = Field(unique=True)
+    mode: str = "global"  # "global" | "routing_set"
+    node_id: Optional[int] = Field(default=None, foreign_key="node.id")
+    balancer_id: Optional[int] = Field(default=None, foreign_key="balancergroup.id")
+    routing_set_id: Optional[int] = Field(default=None, foreign_key="routingset.id")
+    order: int = 0
+    created_at: datetime = Field(
+        default_factory=lambda: datetime.now(timezone.utc),
+    )
+    updated_at: datetime = Field(
+        default_factory=lambda: datetime.now(timezone.utc),
+    )
+
+
 class AutoCheckConfig(SQLModel, table=True):
     """Singleton config (row id=1) for the background auto-speedtest sweep.
 
@@ -966,3 +995,72 @@ class ChainClientChannel(SQLModel, table=True):
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(timezone.utc),
     )
+
+
+# ── AI assistant (1.8.0) ─────────────────────────────────────────────────────
+
+class AssistantConversation(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    title: str = "New chat"
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    # placeholder -> real value for secrets hidden from the model (JSON)
+    redaction_map: str = "{}"
+    # Older turns folded into a running summary (redacted, like the messages);
+    # messages with id <= summary_upto are no longer sent to the model.
+    summary: str = ""
+    summary_upto: int = 0
+    # "chat" (the panel) or "mcp" (plans proposed by an external MCP client;
+    # no model turn after a decision there).
+    source: str = "chat"
+    mcp_token_id: Optional[int] = None
+
+
+class AssistantMessage(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    conversation_id: int = Field(foreign_key="assistantconversation.id", index=True)
+    # user | assistant | tool — stored exactly as the model saw it (redacted)
+    role: str
+    content: str = "{}"  # JSON of the message in the OpenAI chat format
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class AssistantPlan(SQLModel, table=True):
+    """A batch of changes the assistant proposed; runs only once approved."""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    conversation_id: int = Field(foreign_key="assistantconversation.id", index=True)
+    title: str = ""
+    summary: str = ""
+    steps: str = "[]"     # JSON: [{method, path, query, body, note}] (real values)
+    before: str = "[]"    # JSON: current state of what each step touches
+    status: str = "pending"  # pending | running | executed | failed | rejected | undone
+    results: str = "[]"   # JSON: [{status, ok, body}]
+    # JSON: steps that revert an executed plan (computed when it ran)
+    undo: str = "[]"
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    decided_at: Optional[datetime] = None
+    decided_by: Optional[str] = None
+
+
+class McpToken(SQLModel, table=True):
+    """Access token for PiTun's MCP endpoint (/api/mcp). Only a hash is kept;
+    the token is shown once when created."""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    name: str
+    token_hash: str = Field(index=True)
+    prefix: str = ""          # first characters, to tell tokens apart in the UI
+    scope: str = "read"       # read | plan (may propose plans; they wait for approval)
+    created_by: str = ""      # API calls run as this user
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    last_used_at: Optional[datetime] = None
+    revoked: bool = False
+
+
+class AssistantFact(SQLModel, table=True):
+    """A short statement about this install the assistant should remember
+    ("the TV is the Samsung in the living room"). Stored with real values."""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    text: str
+    # Facts the model saved wait for the user; only confirmed ones reach the model.
+    confirmed: bool = True
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

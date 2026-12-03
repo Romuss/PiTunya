@@ -4,6 +4,20 @@ All notable user-facing changes to PiTun. Full per-release detail lives in the
 [GitHub Releases](https://github.com/DaveBugg/PiTun/releases); this file is the
 committed summary.
 
+## v2.7.0 — 2026-12-03
+
+**Merge of upstream PiTun v1.8.0: AI assistant, independent proxy endpoints, networking hardening.**
+
+### Added (from upstream v1.8.0)
+
+- **AI assistant** (✦ button) — chat that turns requests into PiTun changes
+  as plan cards; OpenRouter / OpenAI / Anthropic / local models; secrets
+  redacted before reaching the model; monthly token limit; MCP server.
+- **Independent proxy endpoints** — extra SOCKS5 endpoints (per-flow xray
+  processes), WireGuard outbound SOCKS5.
+- **Networking hardening** — a bad routing rule no longer takes the LAN down;
+  chains on shared panels; leastPing balancer fixes; searchable node pickers.
+
 ## v2.6.0 — 2026-11-18
 
 **Merge of upstream PiTun v1.7.9–v1.7.14.**
@@ -68,6 +82,189 @@ committed summary.
   a new idempotent `034_reconcile_fork_chain` brings any legacy fork DB onto
   the upstream migration chain (drops fork-only tables, renames
   `user.locked_until` → `lock_until`, adds missing upstream columns).
+=======
+## v1.8.0 — 2026-11-29
+
+**AI assistant, independent SOCKS5 endpoints, safer routing and shared-panel chains — with the complete beta hardening batch.**
+
+### Added
+
+- Built-in AI assistant, off by default: OpenRouter, OpenAI, Anthropic and local OpenAI-compatible models; tool-based reads, approval-only change plans, undo, screenshots, memory, quick-action forms, diagnosis, web search, voice input and server access paste. Provider traffic can use the active node or go direct. Optional MCP server with separately issued tokens and panel-approved plans.
+- Dashboard Proxy Endpoints: up to 9 independent SOCKS5 listeners, each with its own xray process and an assigned node or balancer. Global and routing-set modes, automatic port allocation, validation, crash recovery and boot synchronization.
+- Searchable node pickers and hide-unreachable filtering, WireGuard peer egress through an upstream SOCKS5 proxy, and an HTTPS certificate re-issue action.
+
+### Changed
+
+- Invalid routing values are rejected or skipped safely; a config that fails `xray run -test` no longer replaces the working one or takes down the LAN.
+- Chain templates merge with existing panel state and carry per-install ownership marks, so multiple PiTun boxes can share a panel without deleting each other's routes.
+- Balancers using `leastPing` now generate the required xray `observatory` section for both the main flow and extra endpoints.
+
+### Fixed
+
+- Fixed assistant credential/token redaction, web-tool enforcement, microphone cancellation, concurrent undo, MCP-only UI, chat deletion with SQLite foreign keys, endpoint rename lifecycle and every automatic active-node assignment path.
+- Fixed duplicate surviving-chain routes on delete, WireGuard SOCKS state persistence, safe `pitun-params` quoting and disabling SOCKS while `wg-quick` is stopped.
+- Login tokens use PyJWT; backend and frontend tooling dependencies were updated.
+
+## v1.8.0-beta.13 — 2026-11-26
+
+**Fix xray startup for balancers using leastPing.**
+
+### Fixed
+
+- Main-flow and extra-endpoint configs now include the `observatory` section required by xray's `leastPing` strategy, with probes limited to the balancer's member outbounds. Without it, xray rejected the config with `core: not all dependencies are resolved`. Balancers using `random` are unchanged.
+
+## v1.8.0-beta.12 — 2026-11-26
+
+**Security and stability fixes across the assistant, extra proxy endpoints, shared-panel chains and WireGuard.**
+
+### Security
+
+- Pasting a bare hostname and an SSH password into the assistant now always takes the masked credentials path; the password no longer reaches the model. URLs with sensitive query parameters are redacted regardless of token length or hyphen count.
+- Disabling web search now also blocks execution of `web_search` and `web_fetch`, not just their advertisement to the model. Cancelling or closing voice input while the browser is still requesting microphone permission no longer allows recording to start afterwards.
+
+### Fixed
+
+- Extra SOCKS endpoints work with balancers, survive renaming without orphaning the old xray process, keep the current node visible while editing, and validate the SOCKS port before submitting. Automatic active-node selection can no longer assign one node to both the main flow and an endpoint — including delete/boot/subscription recovery, health failover and circle rotation.
+- Deleting one chain from a shared relay no longer duplicates the remaining chains' outbounds and routing rules.
+- Assistant undo is atomically claimed, so concurrent requests cannot run the same revert twice. MCP-only mode keeps plan approval but hides chat and other model-dependent controls.
+- WireGuard deployment now persists its outbound-SOCKS state, credentials with shell metacharacters round-trip safely through `pitun-params`, and disabling outbound SOCKS works when `wg-quick` is already stopped.
+
+## v1.8.0-beta.11 — 2026-11-24
+
+**Extra SOCKS5 endpoints: separate entry points, each pinned to its own node.**
+
+### Added
+
+- The Dashboard's Proxy Endpoints section now lets you add up to 9 extra SOCKS5 endpoints. Each endpoint is its own xray process with its own egress: either a node (global mode — everything goes there) or a routing set whose rules apply first, with the assigned node as the fallback. Ports auto-allocate from 1081 upward (or pick your own). The main flow (TPROXY + SOCKS5 1080 + HTTP 8080) is untouched.
+- A node can drive only one flow at a time: the main flow's active node and every endpoint's node must be unique (balancers are exempt and can repeat). The API refuses double-assignment, and the pickers hide nodes already in use — plus unreachable ones by default.
+
+## v1.8.0-beta.10 — 2026-11-24
+
+**Safer chains on shared panels, WireGuard egress through your own SOCKS5, and friendlier node pickers.**
+
+### Added
+
+- WireGuard servers can route all peer traffic through an upstream SOCKS5 proxy (for example one already running on the same VPS): enable it during install (Deploy → WireGuard → "Route peer traffic through an upstream SOCKS5 proxy") or later from the clients modal. Only WireGuard peers are proxied — SSH and the server's own traffic are untouched, DNS is resolved through the proxy, and UDP is blocked unless the proxy supports it.
+- Long node lists get search: the "Chain via" picker in the node form and the routing rule's target-node picker are now searchable dropdowns, the Dashboard active-node picker and NodeCircle membership lists filter as you type, and the chain picker hides unreachable nodes by default.
+- Nodes page: a persistent "Hide unreachable" checkbox hides nodes whose last check failed (no ping / web unreachable); the choice survives reloads and also drives the chain picker.
+- Settings → HTTPS: "Re-issue certificate" button (useful after the box's LAN IP changes) and a Knowledge Base article on trusting the PiTun CA.
+
+### Fixed
+
+- Two PiTun boxes sharing one x-ui panel no longer fight over chains: the relay config push merges with what is already on the panel instead of replacing it, chain inbounds carry an ownership mark so one install never deletes another install's rows, and tearing down your last chain no longer wipes a foreign install's routes. Reinstalling or uninstalling x-ui on a server that hosts chains now shows a warning first (including chains owned by a different PiTun install).
+- Chain delete never removed its inbounds from the panel: the ownership guard crashed on an internal attribute error before every delete (since v1.6.8). Fixed; remote inbounds are removed again, still guarded against deleting someone else's rows.
+
+## v1.8.0-beta.9 — 2026-11-20
+
+**Fixes the broken v1.8.0-beta.8 backend image.** Use this instead of beta.8.
+
+### Fixed
+
+- The beta.8 backend image was built without its Python packages: a pinned `cryptography` version conflicted with `asyncssh`, and the image build ignored the failed install. The pin is gone (asyncssh decides the version again), and a failed package install now fails the image build. Everything listed under beta.8 is included.
+
+## v1.8.0-beta.8 — 2026-11-20
+
+**A wrong routing rule can no longer take the LAN offline; dependency security fixes.**
+
+### Fixed
+
+- A routing rule with values of the wrong kind (seen live: 16 domains saved as an IP rule) made xray refuse its config, xray died, and the gateway kept sending the whole LAN into it. Now:
+  - the rule is refused when saved, with a hint ("these are domains, choose the rule type 'domain'"); ports, protocols, MAC addresses, geo tags and domains are checked the same way, and the error shows in the rule form;
+  - values xray would refuse are skipped when the config is generated (rules already in the database, imports), with a warning in the log;
+  - a new config that fails xray's check no longer replaces the working one: xray keeps running with the previous config, and the real xray error is shown instead of "empty stderr";
+  - "Reload config" and rule changes bring back an xray that crashed (one stopped on purpose stays stopped).
+
+### Security
+
+- Login tokens now use PyJWT instead of python-jose, which has an open advisory with no fixed release (algorithm confusion with DER-encoded keys; PiTun's HS256 tokens were not exploitable, but the library is no longer used). Existing logins stay valid.
+- Frontend build and test tooling updated to fixed versions: undici (via jsdom), follow-redirects (via axios), minimatch (via the TypeScript ESLint parser) and Vitest. None of these are part of the served web UI.
+
+## v1.8.0-beta.6 — 2026-11-20
+
+**Assistant beta: automatic cleanup.**
+
+### Added
+
+- Screenshots sent to the assistant are removed from stored chats after a retention period (Settings → Assistant → Keep screenshots: 1–90 days, default 7; checked hourly). The chat text stays and the message shows how many screenshots were removed.
+- Internal per-chat locks of idle chats are cleaned up hourly.
+
+## v1.8.0-beta.5 — 2026-11-20
+
+**Assistant beta: MCP server for external agents, security and stability fixes from an audit.**
+
+### Added
+
+- MCP server at `/api/mcp` (Streamable HTTP) for Claude Code, Claude Desktop or any MCP client: the same lookups as the built-in assistant (search, read, find nodes and devices, diagnose) and, with a "can propose plans" token, the ready-made tasks and plans. Proposed changes never apply by themselves: they wait in the chat panel ("MCP: <token name>") until you approve them; the client checks the outcome with `plan_status`. Off by default; Settings → Assistant → MCP issues tokens (shown once, stored as a hash, read-only or plan scope) and shows ready-to-paste client commands. Secrets and server addresses are hidden from the client the same way as from the built-in model.
+- Plans waiting for approval show as a badge on the assistant button and a strip at the top of the chat.
+- Settings → HTTPS says whether the page is open over HTTPS and links to the https:// address of this box; the Windows steps name the right certificate store.
+
+### Changed
+
+- Facts the assistant wants to remember wait for your confirmation (Settings → Assistant) before they are used in later chats.
+- After an update the gateway nginx is checked and restarted, so changes to `nginx.conf` take effect (they did not before).
+
+### Fixed
+
+- Security: the assistant's API calls are checked much more strictly — encoded or relative paths are refused, and backup/restore, exports with credentials, network apply/rollback, panel and PiTun self-updates, uninstall and uploads are off limits. More kinds of secrets are hidden from the model (Reality short ids, seeds, client uuids, panel passwords and tokens, Wi-Fi passphrase, proxy links and subscription URLs in text, WireGuard keys, IPv6 server addresses), including in your own messages. Web pages are fetched from the address that was checked (no DNS rebinding into the LAN), and diagnosis does not probe LAN addresses.
+- Issuing nodes from x-ui failed at the export step.
+- A plan could be applied twice by a fast double click, or stay "running" forever after an internal error; a plan that failed half-way can now be undone, and a retried undo skips the steps that already succeeded.
+- Routing a device no longer takes over a rule shared with other devices.
+- The result of an applied plan is no longer lost when the tab is closed during a long VPS install.
+- Anthropic: a chat could break for good with "thinking block ... different conversation"; cut-off tool calls are no longer run; the whole conversation is cached.
+- OpenAI-compatible: an empty reply no longer breaks the rest of the chat; local models whose server refuses tool calls fall back to JSON in the text.
+- Chat panel: "New chat" and deleting a chat work as expected, the chat cannot be switched while an answer streams, Stop also stops approvals and forms, the microphone is released when the panel closes, forms keep their own values, and decimal commas are accepted in forms.
+
+## v1.8.0-beta.4 — 2026-11-19
+
+**Assistant beta: voice input, add a server by pasting its access.**
+
+First published beta of the AI assistant (off by default: Settings → Assistant). It also contains everything listed under beta.3, beta.2 and beta.1 below, which were not released separately.
+
+### Added
+
+- Voice input: a mic button in the chat. The text lands in the input box for editing before it is sent. Settings → Assistant → Voice input: the browser's own recognition (default), the provider's speech-to-text (OpenAI, or a local server that has it), or an OpenAI-compatible whisper server in the LAN; speech language auto or fixed. Browsers allow the mic only over HTTPS or on localhost.
+- Add a server by pasting its access into the chat, one value per line: IP (or `user@host:port`), password, then optionally user (default root) and port (default 22); `ip: … / password: …` lines work too. The box reads it itself and prepares a plan "save the server + test SSH" (or updates a server with the same address). The password never reaches the model and is not kept in the chat history; plan cards show secrets as dots.
+
+## v1.8.0-beta.3 — 2026-11-19
+
+**Assistant beta: VPS installs, issuing nodes, diagnosis, web search.**
+
+### Added
+
+- Install a panel on a VPS from chat: "put x-ui on the Frankfurt server" prepares a plan for a server already on the Servers page (with a domain: x-ui-pro with nginx and Let's Encrypt; without one: bare 3x-ui for Reality; naive and WireGuard too). After approval the chat follows the install and shows its progress; lines with credentials are hidden. SSH passwords and keys are never asked for in chat.
+- Issue nodes from an x-ui panel: clients are added to an existing inbound (or a new one from a preset on a free port) and each becomes a PiTun node.
+- Diagnosis: "why does example.com not open on the TV?" runs read-only checks (box health, xray, active node, the device's routing, where the site goes and whether it connects) and explains what it found.
+- Web search: the assistant can search the web and open public pages, for example to find a service's domains before a site rule. Requests go out the same way as the provider's; private addresses cannot be opened. Can be switched off in Settings → Assistant.
+- Quick actions (⚡ in the chat): every ready-made task as a form, no model needed. A small model that fails a task twice gets the same form, filled in with what it understood.
+- Small-model mode: the task is picked by one short call with JSON-constrained output, then the model only phrases the answer.
+
+## v1.8.0-beta.2 — 2026-11-19
+
+**Assistant beta: screenshots, memory, undo, small local models.**
+
+### Added
+
+- Screenshots: paste, drop or attach up to 4 images to a message ("what does this error mean?"). They are shrunk in the browser and sent to the model as they are, so crop out anything private; older screenshots are not re-sent on later turns.
+- Memory: the assistant can remember short facts about this install ("the TV is the Samsung in the living room") and uses them in every chat. Settings → Assistant lists them; add or delete there. Long chats are folded into a running summary instead of being cut off.
+- Undo on an applied plan: changed fields get their old values back, created items are deleted, deleted items are re-created (with a new id). The card says which steps cannot be reverted.
+- Ready-made tasks with plain-word arguments: route a device through a node, build a circle from a subscription without some countries, add a rule for a site (domains the LAN really looked up are added). The server finds the ids, reuses existing rules and circles, and asks back when a device name is ambiguous.
+- Small-model mode (auto for local models): only the ready-made tasks, a short prompt and short history; a tool call written as JSON in the reply is understood too.
+- Local model: "Find in LAN" probes the box and the devices on the network for Ollama, LM Studio, llama.cpp and vLLM servers and lists their models.
+
+### Changed
+
+- nginx: assistant requests accept bodies up to 16 MB and may stay silent for up to 10 minutes.
+
+## v1.8.0-beta.1 — 2026-11-19
+
+**Beta: an AI assistant inside PiTun.** Turned off by default (Settings → Assistant).
+
+### Added
+
+- A chat (the ✦ button) that turns requests into PiTun changes: "route the TV through the fastest German node", "build a best circle from my subscription without RU", "send chatgpt.com through a Dutch node". It finds nodes and devices from loose descriptions, reads the current state, and proposes every change as a **plan card**; nothing runs until you press Apply. After a plan runs, the assistant checks the results.
+- Providers: OpenRouter (default), OpenAI, Anthropic, or a local model in the LAN through any OpenAI-compatible server (Ollama, LM Studio, llama.cpp, vLLM). "Test connection" checks that the model really calls tools. Requests to cloud providers can go through the active node or directly.
+- Keys are stored encrypted and never returned by the API. Passwords, keys, UUIDs, subscription URLs and server addresses are replaced with placeholders before anything reaches the model, and put back only when a plan runs.
+- Monthly token limit and a usage counter. Auth, updates, backups and the assistant's own settings are off limits to it.
 
 ## v1.7.14 — 2026-11-15
 
